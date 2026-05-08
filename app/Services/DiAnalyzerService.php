@@ -2,17 +2,33 @@
 
 namespace App\Services;
 
+/**
+ * DI Analyzer — Definitions based on:
+ * https://rishikantsri.in/blog/laravel-8-dependency-injection-details-syntax-usages-real-time-samples-pros-and-cons/
+ *
+ * CONSTRUCTOR INJECTION:
+ *   Type-hint in __construct() parameter + $this->x = $x assignment inside body
+ *   e.g. public function __construct(UserService $userService) {
+ *            $this->userService = $userService;
+ *        }
+ *
+ * METHOD INJECTION:
+ *   Type-hint directly in any method parameter (not __construct)
+ *   e.g. public function show(UserService $userService, $id) { ... }
+ *
+ * PROPERTY INJECTION:
+ *   $this->prop = app(ClassName::class) inside __construct body
+ *   e.g. public function __construct() {
+ *            $this->userService = app(UserService::class);
+ *        }
+ */
 class DiAnalyzerService
 {
-    private const EXCLUDED_TYPES = [
+    // Scalar / built-in types that are NOT injectable class dependencies
+    private const SCALAR_TYPES = [
         'string', 'int', 'integer', 'float', 'double', 'bool', 'boolean',
         'array', 'callable', 'iterable', 'object', 'void', 'null', 'mixed',
         'never', 'self', 'parent', 'static', 'false', 'true', 'resource', 'Closure',
-    ];
-
-    private const HIGH_CONFIDENCE_METHODS = [
-        'handle', 'boot', 'register', 'execute', '__invoke',
-        'run', 'fire', 'process', 'via', 'build',
     ];
 
     // ── Public API ──────────────────────────────────────────────────────────
@@ -33,16 +49,14 @@ class DiAnalyzerService
 
     public function stats(array $matches): array
     {
-        $constructor = collect($matches)->where('type', 'constructor')->count();
-        $method      = collect($matches)->where('type', 'method')->count();
-        $property    = collect($matches)->where('type', 'property')->count();
+        $items = collect($matches);
 
         return [
-            'total'       => count($matches),
-            'constructor' => $constructor,
-            'method'      => $method,
-            'property'    => $property,
-            'files'       => collect($matches)->pluck('file')->unique()->count(),
+            'total'       => $items->count(),
+            'constructor' => $items->where('type', 'constructor')->count(),
+            'method'      => $items->where('type', 'method')->count(),
+            'property'    => $items->where('type', 'property')->count(),
+            'files'       => $items->pluck('file')->unique()->count(),
         ];
     }
 
@@ -50,7 +64,7 @@ class DiAnalyzerService
 
     private function collectFiles(string $root, bool $skipVendor): array
     {
-        $files = [];
+        $files    = [];
         $iterator = new \RecursiveIteratorIterator(
             new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS)
         );
@@ -59,7 +73,10 @@ class DiAnalyzerService
             if ($file->getExtension() !== 'php') {
                 continue;
             }
-            if ($skipVendor && str_contains($file->getPathname(), DIRECTORY_SEPARATOR . 'vendor' . DIRECTORY_SEPARATOR)) {
+            if ($skipVendor && str_contains(
+                $file->getPathname(),
+                DIRECTORY_SEPARATOR . 'vendor' . DIRECTORY_SEPARATOR
+            )) {
                 continue;
             }
             $files[] = $file->getPathname();
@@ -80,115 +97,191 @@ class DiAnalyzerService
         $lines   = explode("\n", $content);
         $matches = [];
 
-        // Find each class block
+        // Find every class declaration in the file
         preg_match_all(
             '/\b(?:abstract\s+|final\s+)?class\s+(\w+)\s*(?:extends\s+[\w\\\\]+\s*)?(?:implements\s+[\w\\\\,\s]+\s*)?\{/s',
             $content,
-            $classMatches,
+            $classHits,
             PREG_OFFSET_CAPTURE
         );
 
-        foreach ($classMatches[0] as $i => $classMatch) {
-            $className  = $classMatches[1][$i][0];
-            $bodyStart  = $classMatch[1] + strlen($classMatch[0]) - 1; // opening {
-            $bodyEnd    = $this->findClosingBrace($content, $bodyStart);
-            $classBody  = substr($content, $bodyStart, $bodyEnd - $bodyStart + 1);
-            $classLine  = substr_count(substr($content, 0, $bodyStart), "\n");
+        foreach ($classHits[0] as $i => $classHit) {
+            $className = $classHits[1][$i][0];
+            $bodyOpen  = $classHit[1] + strlen($classHit[0]) - 1;
+            $bodyClose = $this->findClosingBrace($content, $bodyOpen);
+            $classBody = substr($content, $bodyOpen, $bodyClose - $bodyOpen + 1);
 
             array_push($matches,
-                ...$this->detectConstructorInjection($path, $lines, $classBody, $className, $bodyStart, $content),
-                ...$this->detectMethodInjection($path, $lines, $classBody, $className, $bodyStart, $content),
-                ...$this->detectPropertyInjection($path, $lines, $classBody, $className, $bodyStart, $content),
+                ...$this->detectConstructorInjection($path, $lines, $classBody, $className, $bodyOpen, $content),
+                ...$this->detectMethodInjection($path, $lines, $classBody, $className, $bodyOpen, $content),
+                ...$this->detectPropertyInjection($path, $lines, $classBody, $className, $bodyOpen, $content),
             );
         }
 
         return $matches;
     }
 
-    // ── Constructor Injection ───────────────────────────────────────────────
+    // ── 1. Constructor Injection ────────────────────────────────────────────
+    // Article definition: type-hint in __construct() AND $this->x = $x inside body
 
     private function detectConstructorInjection(
-        string $path, array $lines, string $body,
+        string $path, array $lines, string $classBody,
         string $className, int $bodyStart, string $content
     ): array {
         $matches = [];
 
-        if (! preg_match('/function\s+__construct\s*\(([^)]*(?:\([^)]*\)[^)]*)*)\)/si', $body, $m, PREG_OFFSET_CAPTURE)) {
+        if (! preg_match(
+            '/function\s+__construct\s*\(([^)]*)\)/si',
+            $classBody, $ctorHit, PREG_OFFSET_CAPTURE
+        )) {
             return [];
         }
 
-        foreach ($this->parseParams($m[1][0]) as [$type, $var]) {
-            $ctorLine = $bodyStart + $m[0][1];
-            $lineNo   = $this->findVarLine($lines, $var, substr_count(substr($content, 0, $ctorLine), "\n"));
-            $matches[] = $this->makeMatch('constructor', $className, '__construct', $type, $var, $path, $lineNo, 'high', $lines);
+        $paramsStr   = $ctorHit[1][0];
+        $typedParams = $this->parseParams($paramsStr);
+        if (empty($typedParams)) {
+            return [];
+        }
+
+        // Extract constructor body to check $this->x = $x assignments
+        $ctorSigEnd   = $bodyStart + $ctorHit[0][1] + strlen($ctorHit[0][0]);
+        $ctorBodyOpen = strpos($content, '{', $ctorSigEnd);
+        $ctorBodyEnd  = $ctorBodyOpen !== false
+            ? $this->findClosingBrace($content, $ctorBodyOpen)
+            : -1;
+        $ctorBody = ($ctorBodyOpen !== false)
+            ? substr($content, $ctorBodyOpen, $ctorBodyEnd - $ctorBodyOpen + 1)
+            : '';
+
+        // Build map: $varName (without $) => property assigned to
+        $assignments = [];
+        preg_match_all(
+            '/\$this\s*->\s*(\w+)\s*=\s*\$(\w+)\s*;/',
+            $ctorBody, $assignHits
+        );
+        foreach ($assignHits[1] as $k => $prop) {
+            $assignments[$assignHits[2][$k]] = $prop;
+        }
+
+        $ctorLine = substr_count(substr($content, 0, $bodyStart + $ctorHit[0][1]), "\n");
+
+        foreach ($typedParams as [$typeHint, $varName]) {
+            $varKey = ltrim($varName, '$');
+
+            // Confidence: high if assigned to $this->prop (article pattern)
+            // OR if constructor-promoted (implicit assignment)
+            if (isset($assignments[$varKey])) {
+                $confidence = 'high';
+            } else {
+                // Check for constructor promotion (private/protected/public modifier)
+                $hasPromotion = (bool) preg_match(
+                    '/\b(?:private|protected|public)\b[^,)]*' . preg_quote($varName, '/') . '/',
+                    $paramsStr
+                );
+                $confidence = $hasPromotion ? 'high' : 'medium';
+            }
+
+            $lineNo = $this->findVarLine($lines, $varName, $ctorLine);
+
+            $matches[] = $this->makeMatch(
+                'constructor', $className, '__construct',
+                $typeHint, $varName, $path, $lineNo, $confidence, $lines
+            );
         }
 
         return $matches;
     }
 
-    // ── Method Injection ────────────────────────────────────────────────────
+    // ── 2. Method Injection ─────────────────────────────────────────────────
+    // Article definition: type-hint directly in any method parameter (not __construct)
 
     private function detectMethodInjection(
-        string $path, array $lines, string $body,
+        string $path, array $lines, string $classBody,
         string $className, int $bodyStart, string $content
     ): array {
         $matches = [];
 
         preg_match_all(
-            '/(?:public|protected)\s+function\s+(?!__construct\b)(\w+)\s*\(([^)]*(?:\([^)]*\)[^)]*)*)\)/s',
-            $body, $methods, PREG_OFFSET_CAPTURE | PREG_SET_ORDER
+            '/(?:public|protected)\s+function\s+(?!__construct\b)(\w+)\s*\(([^)]*)\)/s',
+            $classBody, $methodHits, PREG_OFFSET_CAPTURE | PREG_SET_ORDER
         );
 
-        foreach ($methods as $method) {
-            $methodName = $method[1][0];
-            $params     = $this->parseParams($method[2][0]);
-            if (empty($params)) {
+        foreach ($methodHits as $hit) {
+            $methodName  = $hit[1][0];
+            $paramsStr   = $hit[2][0];
+            $typedParams = $this->parseParams($paramsStr);
+
+            if (empty($typedParams)) {
                 continue;
             }
 
-            $conf      = $this->methodConfidence($methodName, count($params));
-            $methodPos = $bodyStart + $method[0][1];
-            $baseLine  = substr_count(substr($content, 0, $methodPos), "\n");
+            $methodPos  = $bodyStart + $hit[0][1];
+            $baseLine   = substr_count(substr($content, 0, $methodPos), "\n");
+            $confidence = $this->methodConfidence($methodName, count($typedParams));
 
-            foreach ($params as [$type, $var]) {
-                $lineNo    = $this->findVarLine($lines, $var, $baseLine);
-                $matches[] = $this->makeMatch('method', $className, $methodName, $type, $var, $path, $lineNo, $conf, $lines);
+            foreach ($typedParams as [$typeHint, $varName]) {
+                $lineNo    = $this->findVarLine($lines, $varName, $baseLine);
+                $matches[] = $this->makeMatch(
+                    'method', $className, $methodName,
+                    $typeHint, $varName, $path, $lineNo, $confidence, $lines
+                );
             }
         }
 
         return $matches;
     }
 
-    // ── Property Injection ──────────────────────────────────────────────────
+    // ── 3. Property Injection ───────────────────────────────────────────────
+    // Article definition: $this->prop = app(ClassName::class) inside __construct
 
     private function detectPropertyInjection(
-        string $path, array $lines, string $body,
+        string $path, array $lines, string $classBody,
         string $className, int $bodyStart, string $content
     ): array {
         $matches = [];
-        $seen    = [];
 
-        preg_match_all(
-            '/(?:public|protected|private)\s+(?:static\s+)?(?:readonly\s+)?\??([A-Z][\w\\\\]*)\s+(\$[a-z_]\w*)\s*(?:;|=)/m',
-            $body, $props, PREG_OFFSET_CAPTURE | PREG_SET_ORDER
-        );
+        if (! preg_match('/function\s+__construct\s*\([^)]*\)/si', $classBody, $ctorHit, PREG_OFFSET_CAPTURE)) {
+            return [];
+        }
 
-        foreach ($props as $prop) {
-            $type = $prop[1][0];
-            $var  = $prop[2][0];
-            $key  = "{$type}:{$var}";
+        $ctorSigEnd   = $bodyStart + $ctorHit[0][1] + strlen($ctorHit[0][0]);
+        $ctorBodyOpen = strpos($content, '{', $ctorSigEnd);
+        $ctorBodyEnd  = $ctorBodyOpen !== false
+            ? $this->findClosingBrace($content, $ctorBodyOpen)
+            : -1;
 
-            if (isset($seen[$key]) || ! $this->isInjectable($type)) {
+        if ($ctorBodyOpen === false) {
+            return [];
+        }
+
+        // Match: $this->prop = app(ClassName::class)
+        //        $this->prop = app()->make(ClassName::class)
+        //        $this->prop = resolve(ClassName::class)
+        $pattern = '/\$this\s*->\s*(\w+)\s*=\s*'
+            . '(?:app\s*\(\s*\)|app|resolve)\s*'
+            . '(?:\(\s*)?\s*'
+            . '(?:->make\s*\(\s*)?'
+            . '([\w\\\\]+)::class\s*\)/s';
+
+        preg_match_all($pattern, $content, $propHits, PREG_OFFSET_CAPTURE | PREG_SET_ORDER);
+
+        foreach ($propHits as $hit) {
+            $hitPos = $hit[0][1];
+
+            // Must be inside the constructor body
+            if ($hitPos < $ctorBodyOpen || $hitPos > $ctorBodyEnd) {
                 continue;
             }
-            $seen[$key] = true;
 
-            $propPos   = $bodyStart + $prop[0][1];
-            $lineNo    = substr_count(substr($content, 0, $propPos), "\n");
-            $hasAnnot  = $this->hasInjectAnnotation($lines, $lineNo);
-            $conf      = $hasAnnot ? 'high' : 'medium';
+            $propName     = $hit[1][0];
+            $injectedType = $hit[2][0];
+            $lineNo       = substr_count(substr($content, 0, $hitPos), "\n");
 
-            $matches[] = $this->makeMatch('property', $className, $var, $type, $var, $path, $lineNo, $conf, $lines);
+            $matches[] = $this->makeMatch(
+                'property', $className, "\$this->{$propName}",
+                $injectedType, "\$this->{$propName}",
+                $path, $lineNo, 'high', $lines
+            );
         }
 
         return $matches;
@@ -199,26 +292,31 @@ class DiAnalyzerService
     private function findClosingBrace(string $content, int $openPos): int
     {
         $depth = 0;
-        for ($i = $openPos; $i < strlen($content); $i++) {
+        $len   = strlen($content);
+        for ($i = $openPos; $i < $len; $i++) {
             if ($content[$i] === '{') $depth++;
             elseif ($content[$i] === '}') {
                 $depth--;
                 if ($depth === 0) return $i;
             }
         }
-        return strlen($content) - 1;
+        return $len - 1;
     }
 
     private function parseParams(string $paramsStr): array
     {
         $results = [];
-        foreach (preg_split('/,\s*/', trim($paramsStr)) as $param) {
-            $param = preg_split('/\s*=\s*\S/', trim($param))[0];
+        foreach (preg_split('/,(?![^(]*\))/', trim($paramsStr)) as $param) {
+            $param = preg_split('/\s*=\s*/', trim($param))[0];
+            // Strip visibility / readonly modifiers (constructor promotion)
             $param = preg_replace('/\b(?:private|protected|public|readonly)\b\s*/i', '', trim($param));
-            if (preg_match('/(\??(?:\\\\?[A-Za-z_][\w\\\\]*))\s+(\$[a-z_]\w*)/', trim($param), $m)) {
-                $type = ltrim($m[1], '?');
-                if ($this->isInjectable($type)) {
-                    $results[] = [$type, $m[2]];
+            if (preg_match(
+                '/(\??(?:\\\\?[A-Za-z_][\w\\\\]*))\s+(\$[a-z_]\w*)/',
+                trim($param), $m
+            )) {
+                $typeHint = ltrim($m[1], '?');
+                if ($this->isInjectable($typeHint)) {
+                    $results[] = [$typeHint, $m[2]];
                 }
             }
         }
@@ -228,14 +326,15 @@ class DiAnalyzerService
     private function isInjectable(string $type): bool
     {
         $base = ltrim(array_reverse(explode('\\', $type))[0], '?');
-        return ! in_array(strtolower($base), self::EXCLUDED_TYPES, true)
+        return ! in_array(strtolower($base), self::SCALAR_TYPES, true)
             && strlen($base) >= 2
             && ctype_upper($base[0]);
     }
 
     private function methodConfidence(string $name, int $paramCount): string
     {
-        if (in_array($name, self::HIGH_CONFIDENCE_METHODS, true)) return 'high';
+        $highMethods = ['handle', 'boot', 'register', '__invoke', 'run', 'fire', 'process', 'execute'];
+        if (in_array($name, $highMethods, true)) return 'high';
         if (str_starts_with($name, 'set') && $paramCount === 1) return 'high';
         return 'medium';
     }
@@ -248,19 +347,10 @@ class DiAnalyzerService
         return $start;
     }
 
-    private function hasInjectAnnotation(array $lines, int $lineNo): bool
-    {
-        for ($i = max(0, $lineNo - 4); $i < $lineNo; $i++) {
-            if (preg_match('/@(?:Inject|inject|Autowired)\b/', $lines[$i] ?? '')) return true;
-        }
-        return false;
-    }
-
     private function makeMatch(
         string $type, string $className, string $methodProp,
         string $injectedType, string $variable,
-        string $file, int $lineNo, string $confidence,
-        array $lines
+        string $file, int $lineNo, string $confidence, array $lines
     ): array {
         return [
             'type'          => $type,
